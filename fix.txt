@@ -1,0 +1,4 @@
+fw_printenv kp_ucaBaseMacAddr
+fw_setenv kp_ucaBaseMacAddr 'fc:34:e2:76:86:3e'
+sync
+reboot
