@@ -344,9 +344,35 @@ def interactive(sess, log):
 def derive_su_password(mac):
     """由 MAC 推导 PT1500-H10 的 root 密码：TeleCom_ + MAC 后 6 位小写。"""
     norm = re.sub(r"[^0-9a-fA-F]", "", mac or "").lower()
-    if len(norm) < 12:
+    if len(norm) != 12:
         return None
     return "TeleCom_" + norm[-6:]
+
+
+def normalize_mac(text):
+    """把 MAC 规范成小写 xx:xx:xx:xx:xx:xx；格式不对返回 None。"""
+    if not text:
+        return None
+    parts = text.strip().replace("-", ":").split(":")
+    if len(parts) != 6:
+        return None
+    if any(not re.fullmatch(r"[0-9a-fA-F]{1,2}", p) for p in parts):
+        return None
+    return ":".join("%02x" % int(p, 16) for p in parts)
+
+
+def mac_problem(mac):
+    """判断 MAC 是否属于明显不能用于自动推导 su 的值；正常返回 None。"""
+    octets = [int(x, 16) for x in mac.split(":")]
+    if octets == [0] * 6:
+        return "全 00 地址"
+    if octets == [0xff] * 6:
+        return "广播地址"
+    if octets[0] & 1:
+        return "组播地址（首字节最低位为 1）"
+    if octets[3:] == [0, 0, 0]:
+        return "后三字节全为 0，像是占位 MAC（友华 OUI fc:34:e2 的起始地址就是 fc:34:e2:00:00:00）"
+    return None
 
 
 def _run(cmd, timeout=4):
@@ -358,22 +384,49 @@ def _run(cmd, timeout=4):
         return ""
 
 
+# macOS 的 arp 输出不补前导零（例如 4:56:65:f2:fc:cc），因此每段允许 1~2 位十六进制
+_MAC_TEXT_RE = re.compile(
+    r"(?i)(?<![0-9a-f:])((?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}|(?:[0-9a-f]{1,2}-){5}[0-9a-f]{1,2})(?![0-9a-f:])"
+)
+
+
+def _mac_from_text(text):
+    """从 arp 输出的一行/一段文本中提取并规范化 MAC。"""
+    m = _MAC_TEXT_RE.search(text or "")
+    if not m:
+        return None
+    parts = re.split(r"[:-]", m.group(1))
+    return ":".join("%02x" % int(p, 16) for p in parts)
+
+
 def detect_mac(host):
-    """从系统 ARP 表读取光猫 MAC（必要时先 ping 一次触发 ARP）。"""
-    mac_re = re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b")
+    """从系统 ARP 表读取光猫 MAC（必要时先 ping 一次触发 ARP）。
+
+    返回规范化的小写 xx:xx:xx:xx:xx:xx，读不到返回 None。
+    这里只读取操作系统邻居表，不会向设备写入任何 MAC 配置。
+    """
+    host_re = re.compile(r"(?<![\d.])" + re.escape(host) + r"(?![\d.])")
 
     def lookup():
         win = sys.platform.startswith("win")
         out = _run(["arp", "-a", host] if win else ["arp", "-n", host])
-        m = mac_re.search(out)
-        if m:
-            return m.group(0).replace("-", ":").lower()
+        mac = _mac_from_text(out)
+        if mac:
+            return mac
         out = _run(["arp", "-a"] if win else ["arp", "-an"])
         for line in out.splitlines():
-            if host in line:
-                m = mac_re.search(line)
-                if m:
-                    return m.group(0).replace("-", ":").lower()
+            # 精确匹配 IP，避免 192.168.1.1 误配 192.168.1.10
+            if host_re.search(line):
+                mac = _mac_from_text(line)
+                if mac:
+                    return mac
+        if sys.platform.startswith("linux"):
+            out = _run(["ip", "neigh", "show", "to", host])
+            for line in out.splitlines():
+                if host_re.match(line.strip()):
+                    mac = _mac_from_text(line)
+                    if mac:
+                        return mac
         return None
 
     mac = lookup()
@@ -447,14 +500,27 @@ def main(argv=None):
 
     su_password = args.su_password
     if not args.no_su and not su_password:
-        mac = args.mac or detect_mac(args.host)
-        if mac:
-            derived = derive_su_password(mac)
-            if derived:
-                su_password = derived
-                log.info("使用 %s 的 MAC=%s，将尝试 su 密码 %s" % (args.host, mac, derived))
+        mac = None
+        if args.mac:
+            mac = normalize_mac(args.mac)
+            if mac is None:
+                log.warn("--mac 格式不正确（应类似 fc:34:e2:12:34:56），跳过自动 su")
         else:
-            log.info("未从 ARP 表获取到 MAC，跳过自动 su；可用 --mac 或 --su-password 指定")
+            mac = detect_mac(args.host)
+            if mac:
+                log.info("本机 ARP 表显示 %s 的 MAC=%s" % (args.host, mac))
+        if mac:
+            problem = mac_problem(mac)
+            if problem:
+                log.warn("MAC=%s 不像是设备的真实 MAC：%s；不会用它自动推导 su。请核对光猫标签/原厂 env 后用 --mac 或 --su-password 指定"
+                         % (mac, problem))
+            else:
+                derived = derive_su_password(mac)
+                if derived:
+                    su_password = derived
+                    log.info("使用 %s 的 MAC=%s，将尝试 su 密码 %s" % (args.host, mac, derived))
+        else:
+            log.warn("未从 ARP 表获取到 %s 的 MAC，跳过自动 su；可用 --mac 或 --su-password 指定" % args.host)
 
     sess = None
     try:
